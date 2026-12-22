@@ -1,0 +1,4 @@
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+effectiveUntil = 2027-01-31
+reason = "PIL.ImageMath is not imported by tdc or any dependency; no fixed release yet, fix merged in python-pillow/Pillow#10641"
