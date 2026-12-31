@@ -64,8 +64,8 @@ def load_part(dataset: str, name: str):
         return load_dataset(dataset, name)
     if name == "pool":
         return load_dataset("parquet", data_files={"train": [str(folder / "pool.parquet")]})
-    files = {s: sorted(str(p) for p in (folder / "chips" / s).glob("*.parquet")) for s in SPLITS}
-    return load_dataset("parquet", data_files=files)
+    files = {s: sorted(str(p) for p in (folder / name / s).glob("*.parquet")) for s in SPLITS}
+    return load_dataset("parquet", data_files={s: found for s, found in files.items() if found})
 
 
 def load_chips(dataset: str, images: bool = True) -> list[dict]:
@@ -97,23 +97,27 @@ def in_sets(chips: list[dict], sets: list[str]) -> list[dict]:
     return [c for c in chips if c["set"] in sets]
 
 
+def write_rows(path: Path, rows: list[dict], features: Features) -> None:
+    """Write rows as parquet, with rgb as a PNG image and outline lists as GeoJSON."""
+    columns: dict[str, list] = {key: [] for key in features}
+    for row in rows:
+        png = io.BytesIO()
+        Image.fromarray(row["rgb"]).save(png, format="PNG")
+        for key, column in columns.items():
+            value = {"bytes": png.getvalue(), "path": None} if key == "image" else row[key]
+            if key.startswith("labels"):
+                value = shapely.to_geojson(shapely.GeometryCollection(value))
+            column.append(value)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Dataset.from_dict(columns, features=features).to_parquet(path)
+
+
 def write_set(folder: Path, split: str, name: str, chips: list[dict]) -> Path:
     """Write chips with their project, tile, decision, source and reason as one parquet shard."""
     path = folder / "chips" / split / f"{name}.parquet"
     if path.exists():
         raise FileExistsError(f"{path} exists; choose another set name")
-    columns: dict[str, list] = {key: [] for key in FEATURES}
-    for c in chips:
-        png = io.BytesIO()
-        Image.fromarray(c["rgb"]).save(png, format="PNG")
-        columns["image"].append({"bytes": png.getvalue(), "path": None})
-        columns["labels"].append(shapely.to_geojson(shapely.GeometryCollection(c["labels"])))
-        columns["bounds"].append(list(c["bounds"]))
-        columns["set"].append(name)
-        for key in ("project", "tile", "decision", "source", "reason", "crs"):
-            columns[key].append(c[key])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Dataset.from_dict(columns, features=FEATURES).to_parquet(path)
+    write_rows(path, [{**c, "set": name} for c in chips], FEATURES)
     return path
 
 

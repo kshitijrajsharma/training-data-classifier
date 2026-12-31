@@ -9,17 +9,25 @@ description = "Chip-level classifier that flags fAIr training chips whose labels
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]
-requires-python = ">=3.14"
+# onnxruntime has no wheel for Python 3.15
+requires-python = ">=3.14,<3.15"
 authors = [{ name = "Kshitij Raj Sharma" }]
 dependencies = [
     "datasets==5.2.0",
     "geopandas==1.2.1",
+    "httpx2==2.18.1",
     "lightning==2.6.6",
+    "mercantile==1.2.1",
     "numpy==2.5.5",
+    "onnxruntime==1.28.0",
+    "onnxscript==0.7.2",
+    "pandas==3.1.2",
     "pillow==13.0.0",
+    "pyproj==3.8.0",
     "pyyaml==6.0.5",
     "rasterio==1.5.2",
     "scikit-learn==1.10.0",
+    "scipy==1.18.1",
     "shapely==2.2.0",
     "timm==1.0.32",
     "torch==2.16.0",
@@ -31,6 +39,9 @@ tdc-train = "tdc.train:main"
 tdc-predict = "tdc.predict:main"
 tdc-calibrate = "tdc.evaluate:calibrate"
 tdc-evaluate = "tdc.evaluate:main"
+tdc-tiles = "tdc.tiles:main"
+tdc-synthetic = "tdc.synthetic:main"
+tdc-outlines = "tdc.outlines:main"
 
 [tool.uv.build-backend]
 module-name = "tdc"

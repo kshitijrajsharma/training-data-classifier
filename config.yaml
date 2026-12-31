@@ -25,3 +25,50 @@ train:
   folds: 5
   precision: bf16-mixed
   num_workers: 8
+
+tiles:
+  sent_back_tasks: 150
+  approved_tasks: 80
+  per_task: 4
+  max_black: 0.02
+  max_blank: 0.3
+  min_area_m2: 10
+  min_shape_m2: 25
+  covered: 0.1
+  same_shape: 0.5
+  same_size: 0.6
+  moved_m: 4.45
+
+synthetic:
+  correct: 0.3
+  rates:
+    missing: 0.55
+    misaligned: 0.3
+    extra: 0.2
+    merged: 0.2
+
+outlines:
+  base_projects: [18516, 29112, 36076, 52740, 62641]
+  update_projects: [18622, 40992, 54258, 58284]
+  backbone: mobilenetv4_conv_small.e2400_r224_in1k
+  input_px: 384
+  teacher: vit_small_patch14_dinov2.lvd142m
+  teacher_px: 504
+  teacher_penalty: 0.01
+  batch_size: 32
+  precision: bf16-mixed
+  base:
+    steps: 3500
+    lr: 0.001
+    hard: 1.0
+  update:
+    steps: 800
+    lr: 0.0003
+    hard: 4.0
+  synthetic_per_tile: 5
+  weight_synthetic: 600
+  weight_reviewed: 200
+  weight_projects: 400
+  penalty: 10.0
+  clean_change: 0.05
+  false_flags: 0.1

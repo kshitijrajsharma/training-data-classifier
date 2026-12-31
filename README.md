@@ -77,6 +77,39 @@ cross-validation fold and writes its out-of-fold scores to `runs/final/foldK/oof
 `tdc-review zoom` draws chosen cells at 512 px. Each `tdc-*` command lists its options with
 `--help`.
 
+## Building outline checker
+
+The [building outline checker](https://huggingface.co/kshitijrajsharma/building-outline-checker)
+finds tiles of a mapped project where buildings are missing or badly drawn. It is a second, smaller
+model that learns from finished Tasking Manager projects.
+
+Train and test it:
+
+```bash
+uv run tdc-outlines train config.yaml runs/outlines
+uv run tdc-outlines evaluate config.yaml runs/outlines
+```
+
+`train` writes the ONNX model, its scorers, the config and a copy of `src/tdc/checker.py`, the script
+that is released with the model.
+
+To add a finished project to the training data:
+
+1. Download the dataset to `data`, as in step 1 of [Add data](#add-data).
+2. Get a [HeiGIT API key](https://api.heigit.org/) for the ohsome API and set it as `HEIGIT_API_KEY`.
+3. Look up the license of the project's image on [OpenAerialMap](https://imagery.hotosm.org) and
+   write it like `CC-BY-4.0`.
+4. Build the tiles, with the buildings before and after validation. If the project instructions give
+   an imagery offset, add `--offset EAST NORTH` in metres:
+
+   ```bash
+   uv run tdc-tiles config.yaml <project> data/tiles/train --license <license>
+   ```
+
+5. Set `dataset: data` in `config.yaml`, add the project number to `update_projects` and train again.
+
+`tdc-synthetic` writes examples of the made-up mistakes that training adds to correct outlines.
+
 ## Develop
 
 ```bash
