@@ -7,9 +7,10 @@ import pytest
 import shapely
 import torch
 import yaml
+from datasets import Features, Image, List, Value
 
 from tdc import checker, outlines, tiles
-from tdc.chips import load_config, write_rows, write_set
+from tdc.chips import load_config, write_rows
 
 NAMES = 22
 
@@ -161,6 +162,20 @@ def write_project(folder: Path, split: str, project: int) -> None:
     write_rows(folder / "tiles" / split / f"{project}.parquet", rows, tiles.FEATURES)
 
 
+CHIP_FEATURES = Features(
+    {
+        "project": Value("int64"),
+        "tile": Value("string"),
+        "decision": Value("string"),
+        "source": Value("string"),
+        "image": Image(),
+        "crs": Value("string"),
+        "bounds": List(Value("float64")),
+        "labels": Value("string"),
+    }
+)
+
+
 def write_chips(folder: Path, split: str, column: int) -> None:
     chips = []
     for i in range(8):
@@ -171,14 +186,13 @@ def write_chips(folder: Path, split: str, column: int) -> None:
                 "tile": f"{split}-{i}",
                 "decision": "incomplete" if i % 2 else "fine",
                 "source": "random",
-                "reason": "",
                 "rgb": picture(4),
                 "crs": "EPSG:4326",
                 "bounds": tile.bounds,
                 "labels": houses(tile, 2 if i % 2 else 4),
             }
         )
-    write_set(folder, split, "main", chips)
+    write_rows(folder / "chips" / split / "main.parquet", chips, CHIP_FEATURES)
 
 
 CONFIG = str(Path(__file__).parents[1] / "config.yaml")

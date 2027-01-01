@@ -31,8 +31,16 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, RandomSampler, TensorDataset
 
 from tdc import checker, synthetic
-from tdc.chips import from_metres, load_chips, load_config, load_part, polygons, raster, to_metres
-from tdc.train import windows
+from tdc.chips import (
+    from_metres,
+    load_chips,
+    load_config,
+    load_part,
+    polygons,
+    raster,
+    to_metres,
+    windows,
+)
 
 MEAN, STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
 REASONS = synthetic.MISTAKES
@@ -554,8 +562,7 @@ def train(args) -> None:
     checked_net = Checker(final, side, **linear).eval()
     export(checked_net, config["window_px"], args.out / "checker.onnx")
     (args.out / "scorers.json").write_text(json.dumps(scorers, indent=2) + "\n")
-    used = {**config, "run_dir": str(args.out.name)}
-    (args.out / "config.yaml").write_text(yaml.safe_dump(used, sort_keys=False))
+    (args.out / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
     shutil.copy(checker.__file__, args.out / "checker.py")
     print("checker ->", args.out)
 

@@ -17,6 +17,10 @@ lint:
 test *ARGS:
     uv run pytest {{ARGS}}
 
-# Train the final ensemble: one model per seed from config.yaml
-run CONFIG="config.yaml" SEEDS="0 1 2 3 4":
-    for seed in {{SEEDS}}; do uv run tdc-train {{CONFIG}} --seed $seed || exit 1; done
+# Train the model
+train CONFIG="config.yaml" OUT="runs/outlines":
+    uv run tdc-outlines train {{CONFIG}} {{OUT}}
+
+# Test the model on the test projects
+evaluate CONFIG="config.yaml" OUT="runs/outlines":
+    uv run tdc-outlines evaluate {{CONFIG}} {{OUT}}

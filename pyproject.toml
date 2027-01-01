@@ -5,7 +5,7 @@ build-backend = "uv_build"
 [project]
 name = "training-data-classifier"
 version = "0.1.0"
-description = "Chip-level classifier that flags fAIr training chips whose labels are incomplete, misaligned or stale."
+description = "Finds tiles of a mapped project where buildings are missing or badly drawn."
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]
@@ -34,11 +34,6 @@ dependencies = [
 ]
 
 [project.scripts]
-tdc-review = "tdc.review:main"
-tdc-train = "tdc.train:main"
-tdc-predict = "tdc.predict:main"
-tdc-calibrate = "tdc.evaluate:calibrate"
-tdc-evaluate = "tdc.evaluate:main"
 tdc-tiles = "tdc.tiles:main"
 tdc-synthetic = "tdc.synthetic:main"
 tdc-outlines = "tdc.outlines:main"
