@@ -1,45 +1,62 @@
 # Building outline checker
 
-Flags the tiles of a mapped project where buildings are probably missing or badly drawn, so
-validators know where to look first.
+Training, evaluation and dataset code for a 1.34 M parameter network that detects building mapping
+mistakes in OpenStreetMap from RGB aerial imagery at zoom 19, tile by tile.
 
 ![Three image tiles with their scores. Two are flagged and have red boxes around buildings that were not mapped.](https://huggingface.co/kshitijrajsharma/building-outline-checker/resolve/main/example.png)
 
-**[Model, results and how to check a project](https://huggingface.co/kshitijrajsharma/building-outline-checker)** · **[Dataset](https://huggingface.co/datasets/kshitijrajsharma/fAIr-training-data-classifier)**
+*Model output on three tiles. Yellow: mapped outlines. Red: predicted unmapped buildings.*
 
-![Diagram of the model. A small network turns the image tile into a building map. The map is compared with the outlines to give a problem score, reasons and the unmapped buildings.](https://huggingface.co/kshitijrajsharma/building-outline-checker/resolve/main/architecture.png)
+| Resource | Link |
+|---|---|
+| Model, results and usage | [building-outline-checker](https://huggingface.co/kshitijrajsharma/building-outline-checker) |
+| Dataset | [fAIr-training-data-classifier](https://huggingface.co/datasets/kshitijrajsharma/fAIr-training-data-classifier) |
 
-## Train and evaluate
+## Setup
 
-It needs [uv](https://docs.astral.sh/uv/), [just](https://just.systems/) and a CUDA GPU. The dataset
-downloads on first use, and the model is written to `runs/outlines`.
+Requires [uv](https://docs.astral.sh/uv/) and [just](https://just.systems/). Training was run on a CUDA
+GPU and used about 10 GB of RAM.
 
 ```bash
 just setup
+```
+
+## Training and evaluation
+
+```bash
 just train
 just evaluate
 ```
 
-`config.yaml` holds every setting. `src/tdc/checker.py` is the script released with the model.
+The dataset is downloaded on first use. Settings are in `config.yaml`, and the model is written to
+`runs/outlines`.
 
-## Learn from a finished project
+## Architecture
 
-Get a [HeiGIT API key](https://api.heigit.org/) and look up the image license on
-[OpenAerialMap](https://imagery.hotosm.org). Replace `PROJECT` with the number of a finished project
-that is not in the dataset.
+![Diagram of the model. A small network turns the image tile into a building map. The map is compared with the outlines to give a problem score, reasons and the unmapped buildings.](https://huggingface.co/kshitijrajsharma/building-outline-checker/resolve/main/architecture.png)
+
+## New projects
+
+`tdc-tiles` builds the tiles of a validated Tasking Manager project that uses OpenAerialMap imagery. It
+needs a [HeiGIT API key](https://api.heigit.org/) and the image license listed on
+[OpenAerialMap](https://imagery.hotosm.org).
 
 ```bash
 export HEIGIT_API_KEY=your-key
-uv run hf download kshitijrajsharma/fAIr-training-data-classifier --repo-type dataset --local-dir data
+uv run hf download kshitijrajsharma/fAIr-training-data-classifier \
+  --repo-type dataset --local-dir data
 uv run tdc-tiles config.yaml PROJECT data/tiles/train --license CC-BY-4.0
 ```
 
-Then set `dataset: data` in `config.yaml`, add the project to `update_projects` and train again. If
-the project has an imagery offset, add `--offset EAST NORTH` in metres.
+Add `--offset EAST NORTH` in metres if the project has an imagery offset. Then set `dataset: data`, add
+the project to `update_projects` in `config.yaml`, and train.
 
-## Contribute
+## Development
 
-Run `just lint` and `just test` before a pull request.
+```bash
+just lint
+just test
+```
 
 ## License
 

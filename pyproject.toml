@@ -5,7 +5,7 @@ build-backend = "uv_build"
 [project]
 name = "training-data-classifier"
 version = "0.1.0"
-description = "Finds tiles of a mapped project where buildings are missing or badly drawn."
+description = "Tile-level detection of building mapping mistakes in OpenStreetMap from aerial imagery."
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]
