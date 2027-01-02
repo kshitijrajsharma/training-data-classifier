@@ -1,6 +1,6 @@
 # Building outline checker
 
-Training, evaluation and dataset code for a 1.34 M parameter network that detects building mapping
+Training, evaluation and dataset code for a 5.6 M parameter network that detects building mapping
 mistakes in OpenStreetMap from RGB aerial imagery at zoom 19, tile by tile.
 
 ![Three image tiles with their scores. Two are flagged and have red boxes around buildings that were not mapped.](https://huggingface.co/kshitijrajsharma/building-outline-checker/resolve/main/example.png)
@@ -14,8 +14,8 @@ mistakes in OpenStreetMap from RGB aerial imagery at zoom 19, tile by tile.
 
 ## Setup
 
-Requires [uv](https://docs.astral.sh/uv/) and [just](https://just.systems/). Training was run on a CUDA
-GPU and used about 10 GB of RAM.
+Requires [uv](https://docs.astral.sh/uv/) and [just](https://just.systems/). Training takes 30 minutes on an
+NVIDIA RTX 4090 laptop GPU and about 22 GB of RAM.
 
 ```bash
 just setup

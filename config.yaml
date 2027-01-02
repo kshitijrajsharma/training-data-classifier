@@ -26,22 +26,22 @@ synthetic:
     merged: 0.2
 
 outlines:
-  base_projects: [18516, 29112, 36076, 52740, 62641]
-  update_projects: [18622, 40992, 54258, 58284]
-  backbone: mobilenetv4_conv_small.e2400_r224_in1k
+  base_projects: [29081, 29145, 33732, 34755, 37627, 50925, 54291, 62178]
+  update_projects: [18516, 18622, 29112, 36076, 40992, 52740, 54258, 58284, 62641]
+  backbone: ecvitt
   input_px: 384
   teacher: vit_small_patch14_dinov2.lvd142m
   teacher_px: 504
   teacher_penalty: 0.01
-  batch_size: 32
+  batch_size: 16
   precision: bf16-mixed
   base:
-    steps: 3500
-    lr: 0.001
+    steps: 18000
+    lr: 0.0003
     hard: 1.0
   update:
-    steps: 800
-    lr: 0.0003
+    steps: 3200
+    lr: 0.0001
     hard: 4.0
   synthetic_per_tile: 5
   weight_synthetic: 600

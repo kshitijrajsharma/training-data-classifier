@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import onnx
 import onnxruntime
 import pytest
 import shapely
@@ -48,7 +49,7 @@ def test_balanced_weights() -> None:
 @pytest.fixture
 def exported(tmp_path: Path) -> tuple[outlines.Checker, Path]:
     torch.manual_seed(0)
-    net = outlines.MapNet("mobilenetv4_conv_small.e2400_r224_in1k", pretrained=False)
+    net = outlines.MapNet("ecvitt", pretrained=False)
     model = outlines.Checker(
         net,
         384,
@@ -81,6 +82,26 @@ def test_exported_checker_gives_the_same_scores_and_runs_in_the_release_script(e
     )
     assert 0 <= problem <= 1
     assert len(reasons) == len(outlines.REASONS)
+
+
+def test_8bit_copy_is_smaller_and_stays_close(exported) -> None:
+    _, folder = exported
+    rng = np.random.default_rng(2)
+    images = torch.from_numpy(rng.integers(1, 255, (4, 3, 512, 512), dtype=np.uint8))
+    outlines.export_8bit(folder, images, torch.zeros(4, 512, 512, dtype=torch.uint8))
+    sizes = [(folder / name).stat().st_size for name in ("checker.onnx", "checker_8bit.onnx")]
+    assert sizes[1] < 0.4 * sizes[0]
+    feed = {"image": images[:1].numpy(), "mask": np.zeros((1, 512, 512), np.uint8)}
+    full, small = (
+        np.asarray(onnxruntime.InferenceSession(folder / name).run(["building_map"], feed)[0])
+        for name in ("checker.onnx", "checker_8bit.onnx")
+    )
+    assert 0 < np.abs(full - small).mean() < 0.02
+    graph = onnx.load(folder / "checker_8bit.onnx").graph
+    makers = {name: node.op_type for node in graph.node for name in node.output}
+    products = [node for node in graph.node if node.op_type == "MatMul"]
+    assert all(makers.get(name) == "DequantizeLinear" for name in products[0].input)
+    assert all(makers.get(name) != "DequantizeLinear" for name in products[-1].input)
 
 
 def rows(scores: list[float], wrong: list[bool]) -> list[dict]:
@@ -159,6 +180,9 @@ def write_project(folder: Path, split: str, project: int) -> None:
                 **tiles.mistakes(before, after, tile, settings),
             }
         )
+    if project == 3:  # like the older tiles, without outlines before validation
+        old = {**rows[0], "labels_before": [], **dict.fromkeys(tiles.MISTAKES)}
+        rows += [old, {**old, "labels_after": []}]
     write_rows(folder / "tiles" / split / f"{project}.parquet", rows, tiles.FEATURES)
 
 
@@ -176,10 +200,10 @@ CHIP_FEATURES = Features(
 )
 
 
-def write_chips(folder: Path, split: str, column: int) -> None:
+def write_chips(folder: Path, split: str, column: int, row: int = 301000) -> None:
     chips = []
     for i in range(8):
-        tile = tiles.tile_box(309000 + column + i, 301000)
+        tile = tiles.tile_box(309000 + column + i, row)
         chips.append(
             {
                 "project": 1,
@@ -193,6 +217,24 @@ def write_chips(folder: Path, split: str, column: int) -> None:
             }
         )
     write_rows(folder / "chips" / split / "main.parquet", chips, CHIP_FEATURES)
+
+
+def write_mapped(folder: Path, first: float = 309300) -> None:
+    tiles_mapped = []
+    for i in range(4):
+        tile = tiles.tile_box(first + i, 301200)
+        tiles_mapped.append(
+            {
+                "project": 9,
+                "tile": f"mapped-{i}",
+                "rgb": picture(4),
+                "crs": "EPSG:4326",
+                "bounds": tile.bounds,
+                "labels": houses(tile, 4),
+            }
+        )
+    features = Features({k: v for k, v in CHIP_FEATURES.items() if k not in ("decision", "source")})
+    write_rows(folder / "mapped" / "train" / "main.parquet", tiles_mapped, features)
 
 
 CONFIG = str(Path(__file__).parents[1] / "config.yaml")
@@ -233,6 +275,7 @@ def test_train_then_evaluate(tmp_path: Path, monkeypatch, capsys) -> None:
         write_chips(data, split, 100 * column)
     for project, split in ((1, "train"), (2, "train"), (3, "train"), (4, "test")):
         write_project(data, split, project)
+    write_mapped(data)
     config = yaml.safe_load(Path(CONFIG).read_text()) | {"dataset": str(data)}
     config["outlines"] |= {"base_projects": [1], "update_projects": [2, 3], "batch_size": 4}
     config["outlines"] |= {"precision": "32-true", "input_px": 64}
@@ -242,10 +285,52 @@ def test_train_then_evaluate(tmp_path: Path, monkeypatch, capsys) -> None:
     path.write_text(yaml.safe_dump(config))
     monkeypatch.setattr(outlines, "MapNet", BrightRoofs)
     monkeypatch.setattr(outlines, "teacher_maps", lambda t, *_: outlines.share(t.after))
+    learned, scored, models, measured, judged = [], [], [], [], []
+    fit_map, fit = outlines.fit_map, outlines.LogisticRegression.fit
+    monkeypatch.setattr(
+        outlines, "fit_map", lambda net, *a: learned.append(len(a[1])) or fit_map(net, *a)
+    )
+    monkeypatch.setattr(
+        outlines.LogisticRegression,
+        "fit",
+        lambda self, x, *a, **k: scored.append(x) or models.append(self) or fit(self, x, *a, **k),
+    )
+    measures, auroc = outlines.measures, outlines.roc_auc_score
+    monkeypatch.setattr(
+        outlines, "measures", lambda *a: measured.append(measures(*a)) or measured[-1]
+    )
+    monkeypatch.setattr(
+        outlines, "roc_auc_score", lambda y, s: judged.append((y, s)) or auroc(y, s)
+    )
     out = tmp_path / "out"
     monkeypatch.setattr("sys.argv", ["tdc-outlines", "train", str(path), str(out)])
     outlines.main()
-    names = {"checker.onnx", "checker.py", "scorers.json", "config.yaml"}
+    assert learned[0] == 8 + 6 + 4  # train chips, base project, mapped tiles
+    assert learned[1] == learned[0] + 2 * 8  # an update project, as often as the others
+    made_up = 6 * yaml.safe_load(path.read_text())["outlines"]["synthetic_per_tile"]
+    sizes = [len(x) for x in scored]
+    assert sizes[2] - sizes[0] > made_up  # a left-out project takes its made-up mistakes along
+    made_up = made_up // 6 * (4 + 6 + 6 + 1)  # fine chips and the update tiles with buildings
+    assert sizes[2] == made_up + 8 + 12 + 14  # chips, counted tiles, all tiles after validation
+    # The scores of left-out project 2, whose mistakes follow those of the four fine chips
+    made, _, before, _ = (values.numpy() for values in measured[:4])
+    others = np.delete(made, slice(4 * 5, 10 * 5), axis=0)
+    assert sizes[0] == len(others) + 8 + 6 + 8
+    spread = others.std(0) + 1e-6
+    scaled = ((before[:6] - others.mean(0)) / spread).clip(-6, 6)
+    expected = scaled @ models[0].coef_[0] + models[0].intercept_[0]
+    assert judged[0][1] == pytest.approx(expected, abs=1e-4)
+    scaled = ((others - others.mean(0)) / spread).clip(-6, 6)
+    assert scored[0][: len(others)] == pytest.approx(scaled, abs=1e-4)
+    assert sizes[-1] == 6 * 2 + 12  # missing buildings and pale places of the counted tiles
+    names = {
+        "checker.onnx",
+        "checker_8bit.onnx",
+        "network.pt",
+        "checker.py",
+        "scorers.json",
+        "config.yaml",
+    }
     assert {f.name for f in out.iterdir()} == names
     capsys.readouterr()
     monkeypatch.setattr("sys.argv", ["tdc-outlines", "evaluate", str(path), str(out)])
@@ -277,4 +362,27 @@ def test_train_refuses_wrong_projects(tmp_path: Path, monkeypatch, change, messa
     path.write_text(yaml.safe_dump(config))
     monkeypatch.setattr("sys.argv", ["tdc-outlines", "train", str(path), str(tmp_path / "out")])
     with pytest.raises(ValueError, match=message):
+        outlines.main()
+
+
+@pytest.mark.parametrize(
+    ("chips", "mapped", "count"),
+    [((0, 301000), 309420, 4), ((0, 301000), 309416, 1), ((420, 301199), 309300, 7)],
+)
+def test_train_refuses_chips_and_tiles_on_the_ground_of_an_update_project(
+    tmp_path: Path, monkeypatch, chips: tuple[int, int], mapped: float, count: int
+) -> None:
+    write_chips(tmp_path / "data", "train", *chips)
+    write_chips(tmp_path / "data", "validation", 100)
+    write_chips(tmp_path / "data", "test", 200)
+    for project, split in ((1, "train"), (2, "train"), (3, "train"), (4, "test")):
+        write_project(tmp_path / "data", split, project)
+    write_mapped(tmp_path / "data", first=mapped)
+    config = yaml.safe_load(Path(CONFIG).read_text()) | {"dataset": str(tmp_path / "data")}
+    config["outlines"] |= {"base_projects": [1], "update_projects": [2, 3]}
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    monkeypatch.setattr("sys.argv", ["tdc-outlines", "train", str(path), str(tmp_path / "out")])
+    monkeypatch.setattr(outlines, "Tiles", None)  # the next step fails at once if the check is gone
+    with pytest.raises(ValueError, match=f"^{count} train chips or tiles touch"):
         outlines.main()

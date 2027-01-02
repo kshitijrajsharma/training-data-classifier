@@ -2,8 +2,8 @@
 
 train:    a small network learns where buildings are from checked outlines and from the maps of a
           frozen DINOv2 network, is then updated with finished projects, and a linear layer learns
-          to score how well outlines fit that map. Writes the checker script with its two model
-          files, and the training config.
+          to score how well outlines fit that map. Writes the checker script with its model
+          files, an 8-bit copy, the network for further training, and the training config.
 evaluate: scores the test tiles with an exported checker and prints the results as JSON.
 """
 
@@ -18,11 +18,18 @@ from typing import Any
 
 import lightning as L
 import numpy as np
+import onnx
 import onnxruntime
 import shapely
 import timm
 import torch
 import yaml
+from lightly_train._models.ecvit.ecvit import (
+    ECVIT_PRESETS,
+    ECVIT_PRETRAINED_URLS,
+    VisionTransformer,
+)
+from onnxruntime.quantization import CalibrationDataReader, QuantType, quantize_static
 from PIL import Image
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import roc_auc_score
@@ -32,6 +39,7 @@ from torch.utils.data import DataLoader, RandomSampler, TensorDataset
 
 from tdc import checker, synthetic
 from tdc.chips import (
+    footprints,
     from_metres,
     load_chips,
     load_config,
@@ -113,6 +121,16 @@ def chip_rows(dataset: str) -> list[dict]:
     return [{**c, "before": c["labels"], "after": c["labels"]} for c in chips]
 
 
+def mapped_rows(dataset: str) -> list[dict]:
+    """Well mapped tiles that teach the network where buildings are."""
+    rows = []
+    for row in load_part(dataset, "mapped")["train"]:
+        rgb = np.asarray(row.pop("image").convert("RGB"))
+        labels = polygons(shapely.from_geojson(row["labels"]).geoms)
+        rows.append({**row, "rgb": rgb, "before": labels, "after": labels})
+    return rows
+
+
 def normalise(image: torch.Tensor) -> torch.Tensor:
     mean, std = (torch.tensor(v, device=image.device).view(1, 3, 1, 1) for v in (MEAN, STD))
     return (image.float() / 255 - mean) / std
@@ -155,15 +173,20 @@ def teacher_maps(tiles: Tiles, fine: np.ndarray, settings: dict) -> torch.Tensor
 
 
 class MapNet(nn.Module):
-    """A small pretrained network with one building logit per 1.2 m cell."""
+    """EdgeCrafter's small transformer with one building logit per 1.2 m cell."""
 
     def __init__(self, backbone: str, pretrained: bool, width: int = 64):
         super().__init__()
-        features: Any = timm.create_model(backbone, pretrained=pretrained, features_only=True)
-        strides, channels = features.feature_info.reduction(), features.feature_info.channels()
-        self.backbone = features
-        self.levels = [strides.index(s) for s in (8, 16, 32)]
-        self.lateral = nn.ModuleList(nn.Conv2d(channels[i], width, 1) for i in self.levels)
+        preset: dict[str, Any] = ECVIT_PRESETS[backbone]
+        channels = preset["embed_dim"]
+        sizes = {name: preset[name] for name in ("embed_dim", "num_heads", "ffn_ratio")}
+        self.backbone = VisionTransformer(**sizes, return_layers=[10, 11])
+        if pretrained:
+            weights = torch.hub.load_state_dict_from_url(
+                ECVIT_PRETRAINED_URLS[backbone], map_location="cpu", weights_only=True
+            )
+            self.backbone.load_state_dict(weights)
+        self.lateral = nn.ModuleList(nn.Conv2d(c, width, 1) for c in (channels // 2, channels))
         self.head = nn.Sequential(
             nn.BatchNorm2d(width),
             nn.ReLU(),
@@ -175,11 +198,17 @@ class MapNet(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        found = self.backbone(x)
-        size = found[self.levels[0]].shape[-2:]
+        height, width = x.shape[-2] // 16, x.shape[-1] // 16
+        fine = []
+        convolutions: Any = self.backbone.patch_embed.convs
+        hook = convolutions[-1].register_forward_hook(lambda *call: fine.append(call[2]))
+        blocks = self.backbone(x)
+        hook.remove()
+        coarse = (blocks[0] + blocks[1]) / 2
+        found = [fine[0], coarse.transpose(1, 2).reshape(len(x), -1, height, width)]
         total = sum(
-            F.interpolate(layer(found[i]), size=size, mode="bilinear")
-            for layer, i in zip(self.lateral, self.levels, strict=True)
+            F.interpolate(layer(level), size=(height * 2, width * 2), mode="bilinear")
+            for layer, level in zip(self.lateral, found, strict=True)
         )
         return F.interpolate(self.head(total), size=(CELLS, CELLS), mode="bilinear")[:, 0]
 
@@ -369,6 +398,35 @@ def export(model: Checker, pixels: int, path: Path) -> None:
     )
 
 
+class Examples(CalibrationDataReader):
+    """Training tiles that set the value ranges of the 8-bit copy."""
+
+    def __init__(self, images: torch.Tensor, masks: torch.Tensor):
+        picks = np.random.default_rng(0).permutation(len(images))[:64].tolist()
+        self.feeds = iter({"image": images[[i]].numpy(), "mask": masks[[i]].numpy()} for i in picks)
+
+    def get_next(self) -> Any:
+        return next(self.feeds, None)
+
+
+def export_8bit(folder: Path, images: torch.Tensor, masks: torch.Tensor) -> None:
+    """A smaller copy of checker.onnx; the comparison with the outlines keeps full precision."""
+    kinds = ["Conv", "MatMul"]
+    nodes = onnx.load(folder / "checker.onnx").graph.node
+    # Nodes are in order of use, and the scores are computed after the map
+    scoring = [node.name for node in nodes if node.op_type in kinds][-1]
+    quantize_static(
+        folder / "checker.onnx",
+        folder / "checker_8bit.onnx",
+        Examples(images, masks),
+        per_channel=True,
+        activation_type=QuantType.QUInt8,
+        weight_type=QuantType.QInt8,
+        op_types_to_quantize=kinds,
+        nodes_to_exclude=[scoring],
+    )
+
+
 def balanced(y: np.ndarray, total: float) -> np.ndarray:
     """Weights that give both classes half of the total."""
     return total * np.where(y, 0.5 / max(y.sum(), 1), 0.5 / max((~y).sum(), 1))
@@ -405,7 +463,6 @@ def spots(building: torch.Tensor, row: dict, valid: torch.Tensor) -> tuple[list,
 def fit_scores(
     config: dict,
     chips: Tiles,
-    base: Tiles,
     update: Tiles,
     maps: dict[str, torch.Tensor],
 ) -> tuple[dict, dict]:
@@ -415,37 +472,40 @@ def fit_scores(
     split = np.array([c["split"] for c in chips.rows])
     source = np.array([c["source"] for c in chips.rows])
     correct = [(chips, "chips", int(i)) for i in np.flatnonzero((split == "train") & ~label)]
-    correct += [(base, "base", i) for i in range(len(base.rows)) if base.rows[i]["after"]]
+    correct += [(update, "update", i) for i, row in enumerate(update.rows) if row["after"]]
     covers, index, made = synthetic_masks([tiles.rows[i] for tiles, _, i in correct], config)
     building = torch.stack([maps[name][i] for _, name, i in correct])
     valid = share(torch.stack([tiles.valid[i] for tiles, _, i in correct]))
     x_made = measures(building[index], covers, valid[index]).numpy()
-    mean, std = x_made.mean(0), x_made.std(0) + 1e-6
+    made_from = np.array([tiles.rows[i]["project"] for tiles, _, i in correct])[index]
 
-    def scaled(x) -> np.ndarray:
-        return ((np.asarray(x) - mean) / std).clip(-6, 6)
+    def scaled(x: np.ndarray, made_up: np.ndarray) -> np.ndarray:
+        return ((x - made_up.mean(0)) / (made_up.std(0) + 1e-6)).clip(-6, 6)
 
     x_chips = measures(maps["chips"], share(chips.after), share(chips.valid)).numpy()
     x_before, x_after = (
         measures(maps["update"], share(mask), share(update.valid)).numpy()
         for mask in (update.before, update.after)
     )
+    # Tiles without earlier outlines have no counts; they only give correct outlines
+    judged = np.array([row["missing"] is not None for row in update.rows])
     real = {
-        "missing": np.array([row["missing"] > 0 for row in update.rows]),
-        "misaligned": np.array([row["moved"] > 0 for row in update.rows]),
-        "extra": np.array([row["extra"] > 0 for row in update.rows]),
+        "missing": np.array([bool(row["missing"]) for row in update.rows]),
+        "misaligned": np.array([bool(row["moved"]) for row in update.rows]),
+        "extra": np.array([bool(row["extra"]) for row in update.rows]),
     }
     wrong = np.array(
         [any(row[k] for k in ("missing", "extra", "moved", "shape")) for row in update.rows]
     )
     joined = (update.before.bool() | update.after.bool()).flatten(1).sum(1).clamp(min=1)
     changed = (update.before.bool() ^ update.after.bool()).flatten(1).sum(1) / joined
-    clean = ~wrong & (changed.numpy() <= options["clean_change"])
+    clean = judged & ~wrong & (changed.numpy() <= options["clean_change"])
     reviewed = (split == "train") & (source != "seed")
 
-    def layer(use: np.ndarray, reason: int | None) -> tuple[np.ndarray, float]:
+    def layer(use: np.ndarray, reason: int | None) -> tuple[np.ndarray, float, np.ndarray]:
         truth = made.any(1) if reason is None else made[:, reason]
-        parts = [(x_made, truth, options["weight_synthetic"])]
+        known = ~np.isin(made_from, update.project[~use])
+        parts = [(x_made[known], truth[known], options["weight_synthetic"])]
         if reason is None:
             parts.append((x_chips[reviewed], label[reviewed], options["weight_reviewed"]))
         if reason is None or REASONS[reason] in real:
@@ -455,21 +515,21 @@ def fit_scores(
             y = np.concatenate([is_wrong[kept], np.zeros(use.sum(), bool)])
             parts.append((x, y, options["weight_projects"]))
         model = LogisticRegression(alpha=options["penalty"], max_iter=2000).fit(
-            scaled(np.concatenate([x for x, _, _ in parts])),
+            scaled(np.concatenate([x for x, _, _ in parts]), x_made[known]),
             np.concatenate([y for _, y, _ in parts]),
             sample_weight=np.concatenate([balanced(y, total) for _, y, total in parts]),
         )
-        return model.coef_[0], float(model.intercept_[0])
+        return model.coef_[0], float(model.intercept_[0]), x_made[known]
 
     held_out = np.zeros(len(update.rows))
     for project in np.unique(update.project):
-        weights, bias = layer(update.project != project, None)
+        weights, bias, made_up = layer(update.project != project, None)
         mine = update.project == project
-        held_out[mine] = scaled(x_before[mine]) @ weights + bias
+        held_out[mine] = scaled(x_before[mine], made_up) @ weights + bias
     everything = np.ones(len(update.rows), bool)
     layers = [layer(everything, reason) for reason in (None, *range(len(REASONS)))]
     calibrate = (split == "validation") & (source == "random")
-    raw = scaled(x_chips[calibrate]) @ layers[0][0] + layers[0][1]
+    raw = scaled(x_chips[calibrate], x_made) @ layers[0][0] + layers[0][1]
     fitted = LogisticRegression(alpha=1e-6).fit(raw[:, None], label[calibrate])
     slope, start = float(fitted.coef_[0, 0]), float(fitted.intercept_[0])
     limit = np.quantile(held_out[clean], 1 - options["false_flags"])
@@ -477,6 +537,7 @@ def fit_scores(
     found = [
         spots(building, row, valid)
         for building, row, valid in zip(maps["update"], update.rows, update.valid, strict=True)
+        if row["missing"] is not None
     ]
     x_spots = np.array([f for features, _ in found for f in features])
     y_spots = np.array([y for _, answers in found for y in answers])
@@ -493,10 +554,10 @@ def fit_scores(
         },
     }
     linear = {
-        "mean": mean,
-        "std": std,
-        "weights": np.stack([weights for weights, _ in layers]),
-        "bias": np.array([bias for _, bias in layers]),
+        "mean": x_made.mean(0),
+        "std": x_made.std(0) + 1e-6,
+        "weights": np.stack([weights for weights, _, _ in layers]),
+        "bias": np.array([bias for _, bias, _ in layers]),
         "calibration": np.array([slope, start]),
     }
     for project in np.unique(update.project):
@@ -520,14 +581,20 @@ def train(args) -> None:
         project_rows(config["dataset"], "train", options[name])
         for name in ("base_projects", "update_projects")
     )
+    base_list += mapped_rows(config["dataset"])
+    ground = footprints([c for c in chip_list if c["split"] == "train"] + base_list)
+    near = shapely.STRtree(ground.values).query(footprints(update_list).values, "intersects")
+    if near.size:
+        count = len(np.unique(near[1]))
+        raise ValueError(f"{count} train chips or tiles touch a tile of update_projects")
     tiles = Tiles([*chip_list, *base_list, *update_list], config)
     first_base = len(chip_list)
     first_update = first_base + len(base_list)
-    chips, base = tiles.part(0, first_base), tiles.part(first_base, first_update)
+    chips = tiles.part(0, first_base)
     update = tiles.part(first_update, len(tiles.rows))
     in_train = np.array([c["split"] == "train" for c in chips.rows])
     fine = in_train & np.array([c["decision"] == "fine" for c in chips.rows])
-    checked = np.concatenate([fine, np.ones(len(base.rows) + len(update.rows), bool)])
+    checked = np.concatenate([fine, np.ones(len(base_list) + len(update_list), bool)])
     data = TensorDataset(
         tiles.image,
         share(tiles.after),
@@ -541,7 +608,7 @@ def train(args) -> None:
 
     def updated(projects: np.ndarray) -> MapNet:
         new = first_update + np.flatnonzero(projects)
-        repeated = np.repeat(new, max(1, len(known) // (2 * len(new))))
+        repeated = np.repeat(new, max(1, round(len(known) / len(new))))
         fresh = MapNet(options["backbone"], False)
         fresh.load_state_dict(start)
         return fit_map(fresh, data, np.concatenate([known, repeated]), options["update"], config)
@@ -554,13 +621,14 @@ def train(args) -> None:
     final = updated(np.ones(len(update.rows), bool))
     maps = {
         "chips": building_maps(final, chips.image, side),
-        "base": building_maps(final, base.image, side),
         "update": unseen,
     }
-    linear, scorers = fit_scores(config, chips, base, update, maps)
     args.out.mkdir(parents=True, exist_ok=True)
+    torch.save(final.state_dict(), args.out / "network.pt")
+    linear, scorers = fit_scores(config, chips, update, maps)
     checked_net = Checker(final, side, **linear).eval()
     export(checked_net, config["window_px"], args.out / "checker.onnx")
+    export_8bit(args.out, chips.image[in_train], chips.after[in_train])
     (args.out / "scorers.json").write_text(json.dumps(scorers, indent=2) + "\n")
     (args.out / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
     shutil.copy(checker.__file__, args.out / "checker.py")
